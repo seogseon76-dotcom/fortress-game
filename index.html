@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>Fortress</title>
+<style>
+  html,body{margin:0;height:100%;background:#F0EDE4;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:'Segoe UI',sans-serif;color:#1F1E1B}
+  canvas{display:block;border-radius:16px;box-shadow:0 20px 60px rgba(31,30,27,.14)}
+  #help{margin-top:14px;font-size:12.5px;color:#8A857A;text-align:center;line-height:1.8}
+  kbd{background:#FBFAF6;border:1px solid #DDD8CA;border-radius:5px;padding:1px 7px;font-size:11.5px;color:#57534A;box-shadow:0 1px 0 #DDD8CA}
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="600"></canvas>
+<div id="help">
+  <kbd>◀</kbd><kbd>▶</kbd> 각도 &nbsp; <kbd>▲</kbd><kbd>▼</kbd> 파워 &nbsp;
+  <kbd>A</kbd><kbd>D</kbd> 이동 &nbsp; <kbd>E</kbd> 무기 전환 &nbsp;
+  <kbd>Space</kbd> 차지 발사 &nbsp; <kbd>R</kbd> 타이틀
+</div>
+<script>
+'use strict';
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const GH = 540;
+const GRAVITY = 0.18, MAX_HP = 100;
+const SERIF = 'Georgia, "Times New Roman", serif';
+const SANS  = '"Segoe UI", sans-serif';
+const ACCENT = '#D97757';
+let tick = 0;
+
+// ---------- 무기 / 탱크 / 난이도 ----------
+const WEAPONS = {
+  normal : { name:'일반탄',  r:34, dmg:1.0 },
+  heavy  : { name:'헤비샷',  r:56, dmg:1.7 },
+  spread : { name:'3연발',   r:22, dmg:0.55, count:3, spreadDeg:6 },
+  cluster: { name:'분열탄',  r:20, dmg:0.5,  cluster:4 },
+};
+const TANK_TYPES = [
+  { id:'cannon', name:'캐논',      special:'heavy',   desc:'헤비샷 · 대형 폭발' },
+  { id:'multi',  name:'멀티',      special:'spread',  desc:'3연발 스프레드' },
+  { id:'strike', name:'스트라이크', special:'cluster', desc:'공중 분열탄' },
+];
+const DIFFS = [
+  { name:'쉬움',   errA:9,   errP:12 },
+  { name:'보통',   errA:4.5, errP:6  },
+  { name:'어려움', errA:1.2, errP:2  },
+];
+
+// ---------- 테마 (Claude palette) ----------
+const THEMES = [
+  { id:'dawn',
+    sky:'#F3F0E7', hillFar:'#E7E1D1', hillNear:'#DAD3BF',
+    ground:'#35322B', groundTop:'#57513F',
+    cloud:'#E9E3D3',
+    card:'#FBFAF6', cardBorder:'#E3DDCE', shadow:'rgba(31,30,27,0.08)',
+    text:'#1F1E1B', sub:'#8A857A', track:'rgba(31,30,27,0.09)',
+    trail:'rgba(31,30,27,0.35)' },
+  { id:'dusk',
+    sky:'#262624', hillFar:'#2E2D2A', hillNear:'#383632',
+    ground:'#EBE6D8', groundTop:'#FFFDF5',
+    cloud:'#2E2D2A',
+    card:'#31302C', cardBorder:'#454440', shadow:'rgba(0,0,0,0.35)',
+    text:'#EDE9DC', sub:'#8F8B80', track:'rgba(237,233,220,0.14)',
+    trail:'rgba(237,233,220,0.4)' },
+];
+let theme = THEMES[0];
+let hills = [], clouds = [];
+function genScenery(){
+  hills = [];
+  for(let layer=0; layer<2; layer++){
+    const n = 3, amp=[], freq=[], ph=[];
+    for(let i=0;i<n;i++){ amp.push(14+Math.random()*30); freq.push(0.002+Math.random()*0.006); ph.push(Math.random()*7); }
+    hills.push({ base: layer===0? 330 : 400, amp, freq, ph });
+  }
+  clouds = [];
+  for(let i=0;i<5;i++)
+    clouds.push({x: Math.random()*W, y: 40+Math.random()*140, s: 0.8+Math.random()*1.1, v: 0.05+Math.random()*0.1});
+}
+function hillY(h, x){
+  let y = h.base;
+  for(let i=0;i<3;i++) y += h.amp[i]*Math.sin(x*h.freq[i]+h.ph[i]);
+  return y;
+}
+
+// ---------- 지형 ----------
+let terrain;
+function genTerrain(){
+  terrain = new Float32Array(W);
+  const n = 4, amp = [], freq = [], ph = [];
+  for(let i=0;i<n;i++){ amp.push(20+Math.random()*45); freq.push(0.003+Math.random()*0.012); ph.push(Math.random()*Math.PI*2); }
+  for(let x=0;x<W;x++){
+    let y = GH*0.72;
+    for(let i=0;i<n;i++) y += amp[i]*Math.sin(x*freq[i]+ph[i]);
+    terrain[x] = Math.min(GH-24, Math.max(190, y));
+  }
+}
+function groundAt(x){ x = Math.round(x); if(x<0)x=0; if(x>=W)x=W-1; return terrain[x]; }
+function crater(cx, cy, r){
+  for(let x=Math.max(0,Math.floor(cx-r)); x<=Math.min(W-1,Math.ceil(cx+r)); x++){
+    const dx = x-cx, span = Math.sqrt(Math.max(0, r*r-dx*dx));
+    const bottom = cy+span;
+    if(bottom > terrain[x]) terrain[x] = Math.min(GH-6, bottom);
+  }
+}
+
+// ---------- 상태 ----------
+let tanks, cur, wind, state, projs, particles, crates, msg, msgTimer, charge, charging, winner;
+let mode = 0;
+let menu = { sel:0, diff:1, p1:0, p2:1 };
+let aiPlan = null, aiTimer = 0;
+
+function makeTank(x, color, colorDark, name, facingRight, typeIdx){
+  return { x, y:0, hp:MAX_HP, color, colorDark, name, type:TANK_TYPES[typeIdx],
+           angle: facingRight? 45 : 135, power: 55, fuel: 100,
+           weapon:'normal', specialAmmo:3, alive:true };
+}
+function settle(t){ t.y = groundAt(t.x) - 6; }
+function newWind(){ wind = (Math.random()*2-1) * 0.06; }
+function say(s){ msg = s; msgTimer = 120; }
+function isAI(i){ return mode===0 && i===1; }
+
+function toTitle(){ state = 'title'; theme = THEMES[0]; genScenery(); }
+function startGame(){
+  theme = THEMES[Math.floor(Math.random()*THEMES.length)];
+  genScenery();
+  genTerrain();
+  const p2type = mode===0 ? Math.floor(Math.random()*TANK_TYPES.length) : menu.p2;
+  tanks = [ makeTank(80+Math.random()*120,  '#D97757', '#B0552F', 'Red', true, menu.p1),
+            makeTank(W-200+Math.random()*120, '#6E8CA8', '#52708C', mode===0?'Claude':'Blue', false, p2type) ];
+  tanks.forEach(settle);
+  cur = 0; projs = []; particles = []; crates = []; winner = null;
+  charging = false; charge = 0; aiPlan = null;
+  newWind();
+  state = 'aim';
+  say(tanks[cur].name + '의 턴');
+}
+
+// ---------- 입력 ----------
+const keys = {};
+addEventListener('keydown', e=>{
+  if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' ','Tab'].includes(e.key)) e.preventDefault();
+  if(state==='title'){
+    const rows = menuRows();
+    if(e.key==='ArrowUp')   menu.sel = (menu.sel+rows.length-1)%rows.length;
+    if(e.key==='ArrowDown') menu.sel = (menu.sel+1)%rows.length;
+    if(e.key==='ArrowLeft')  rows[menu.sel].change(-1);
+    if(e.key==='ArrowRight') rows[menu.sel].change(1);
+    if(e.key==='Enter') startGame();
+    return;
+  }
+  if(e.key==='r'||e.key==='R'){ toTitle(); return; }
+  if(state!=='aim' || isAI(cur)) { keys[e.key]=true; return; }
+  const t = tanks[cur];
+  if(e.key===' ' && !charging){ charging = true; charge = t.power*0.3; }
+  if(e.key==='e'||e.key==='E'){
+    if(t.weapon==='normal'){
+      if(t.specialAmmo>0) t.weapon='special';
+      else say('특수탄 없음');
+    } else t.weapon='normal';
+  }
+  keys[e.key] = true;
+});
+addEventListener('keyup', e=>{
+  keys[e.key] = false;
+  if(e.key===' ' && charging && state==='aim' && !isAI(cur)) fire(tanks[cur], charge);
+});
+
+function menuRows(){
+  const rows = [
+    { label:'모드', value: mode===0?'AI 대전':'2인 대전',
+      change:d=>{ mode=(mode+2+d)%2; menu.sel=0; } },
+  ];
+  if(mode===0) rows.push({ label:'난이도', value: DIFFS[menu.diff].name,
+      change:d=>{ menu.diff=(menu.diff+3+d)%3; } });
+  rows.push({ label:'P1 탱크', value: TANK_TYPES[menu.p1].name+' · '+TANK_TYPES[menu.p1].desc,
+      change:d=>{ menu.p1=(menu.p1+3+d)%3; } });
+  if(mode===1) rows.push({ label:'P2 탱크', value: TANK_TYPES[menu.p2].name+' · '+TANK_TYPES[menu.p2].desc,
+      change:d=>{ menu.p2=(menu.p2+3+d)%3; } });
+  if(menu.sel >= rows.length) menu.sel = rows.length-1;
+  return rows;
+}
+
+// ---------- 발사 / 폭발 ----------
+function currentWeapon(t){
+  return t.weapon==='special' ? WEAPONS[t.type.special] : WEAPONS.normal;
+}
+function fire(t, pw){
+  charging = false;
+  pw = Math.min(100, Math.max(10, pw));
+  const w = currentWeapon(t);
+  if(t.weapon==='special'){
+    t.specialAmmo--;
+    if(t.specialAmmo<=0) t.weapon='normal';
+  }
+  const count = w.count || 1, spread = w.spreadDeg || 0;
+  for(let i=0;i<count;i++){
+    const a = (t.angle + (i-(count-1)/2)*spread) * Math.PI/180;
+    const v = pw*0.16;
+    projs.push({ x: t.x + Math.cos(a)*18, y: t.y - 10 - Math.sin(a)*18,
+                 vx: Math.cos(a)*v, vy: -Math.sin(a)*v,
+                 weapon: w, owner: t, age: 0, bomblet:false, trail: [] });
+  }
+  state = 'fly';
+}
+function explode(x, y, w){
+  crater(x, y, w.r);
+  particles.push({type:'ring', x, y, r:w.r, life:22, max:22});
+  particles.push({type:'flash', x, y, r:w.r*0.55, life:10, max:10});
+  const pn = Math.round(w.r*0.8);
+  for(let i=0;i<pn;i++){
+    const a = Math.random()*Math.PI*2, s = 1+Math.random()*3.8*(w.r/34);
+    particles.push({x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s-1.6, life:26+Math.random()*24,
+                    col: ['#D97757','#E8A87C','#B0552F','#D4A27F'][Math.floor(Math.random()*4)]});
+  }
+  for(const t of tanks){
+    if(!t.alive) continue;
+    const d = Math.hypot(t.x-x, t.y-y);
+    if(d < w.r+14){
+      const dmg = Math.round(Math.max(6, (45*(1 - d/(w.r+14)) + 10) * w.dmg));
+      t.hp -= dmg;
+      if(t.hp<=0){ t.hp=0; t.alive=false; }
+    }
+    settle(t);
+  }
+  crates = crates.filter(c => Math.hypot(c.x-x, c.y-y) > w.r+10);
+  crates.forEach(c => c.y = groundAt(c.x)-8);
+}
+function resolveTurn(){
+  const survivors = tanks.filter(t=>t.alive);
+  if(survivors.length < 2){
+    state = 'over';
+    winner = survivors.length===1 ? survivors[0] : null;
+  } else nextTurn();
+}
+function nextTurn(){
+  cur = 1-cur;
+  tanks[cur].fuel = 100;
+  newWind();
+  aiPlan = null; aiTimer = 45;
+  state = 'aim';
+  say(tanks[cur].name + '의 턴');
+  if(crates.length < 2 && Math.random() < 0.35){
+    for(let tries=0; tries<20; tries++){
+      const x = 60 + Math.random()*(W-120);
+      if(tanks.every(t => Math.abs(t.x-x) > 70)){
+        const types = ['repair','ammo','fuel'];
+        crates.push({ x, y: groundAt(x)-8, type: types[Math.floor(Math.random()*3)] });
+        say('보급상자 드랍');
+        break;
+      }
+    }
+  }
+}
+
+// ---------- AI ----------
+function simulateShot(t, angleDeg, power){
+  const enemy = tanks[1-cur];
+  const a = angleDeg*Math.PI/180, v = power*0.16;
+  let x = t.x + Math.cos(a)*18, y = t.y - 10 - Math.sin(a)*18;
+  let vx = Math.cos(a)*v, vy = -Math.sin(a)*v;
+  for(let step=0; step<6000; step++){
+    vy += GRAVITY/3; vx += wind/3; x += vx/3; y += vy/3;
+    if(x<-50||x>W+50||y>GH+80) return null;
+    if(step>36 && Math.hypot(enemy.x-x, enemy.y-6-y) < 13) return {x:enemy.x, y:enemy.y};
+    if(y >= groundAt(x)) return {x, y};
+  }
+  return null;
+}
+function randn(){ return Math.random()+Math.random()+Math.random()-1.5; }
+function aiComputePlan(){
+  const t = tanks[cur], enemy = tanks[1-cur];
+  const facingLeft = enemy.x < t.x;
+  let best = null, bestScore = 1e9;
+  const evalShot = (ang, pw)=>{
+    const hit = simulateShot(t, ang, pw);
+    if(!hit) return;
+    const score = Math.abs(hit.x - enemy.x) + Math.abs(hit.y - enemy.y)*0.3;
+    if(score < bestScore){ bestScore = score; best = {angle:ang, power:pw}; }
+  };
+  const aLo = facingLeft? 95:10, aHi = facingLeft? 170:85;
+  for(let ang=aLo; ang<=aHi; ang+=5)
+    for(let pw=20; pw<=100; pw+=6) evalShot(ang, pw);
+  if(best){
+    const b = {...best};
+    for(let ang=b.angle-4; ang<=b.angle+4; ang+=1)
+      for(let pw=Math.max(10,b.power-5); pw<=Math.min(100,b.power+5); pw+=1) evalShot(ang, pw);
+  }
+  if(!best) best = { angle: facingLeft?135:45, power: 60 };
+  const d = DIFFS[menu.diff];
+  best.angle = Math.max(0, Math.min(180, best.angle + randn()*d.errA));
+  best.power = Math.max(10, Math.min(100, best.power + randn()*d.errP));
+  best.useSpecial = t.specialAmmo>0 && bestScore<40 && Math.random()<0.55;
+  return best;
+}
+function aiUpdate(){
+  const t = tanks[cur];
+  if(aiTimer>0){ aiTimer--; return; }
+  if(!aiPlan){
+    aiPlan = aiComputePlan();
+    t.weapon = aiPlan.useSpecial ? 'special' : 'normal';
+  }
+  const da = aiPlan.angle - t.angle;
+  if(Math.abs(da) > 1){ t.angle += Math.sign(da)*Math.min(1.5, Math.abs(da)); return; }
+  t.angle = aiPlan.angle;
+  const dp = aiPlan.power - t.power;
+  if(Math.abs(dp) > 1){ t.power += Math.sign(dp)*Math.min(1.5, Math.abs(dp)); return; }
+  t.power = aiPlan.power;
+  if(aiPlan.wait === undefined) aiPlan.wait = 25;
+  if(aiPlan.wait-- > 0) return;
+  fire(t, aiPlan.power);
+}
+
+// ---------- 업데이트 ----------
+function pickupCrates(t){
+  for(let i=crates.length-1;i>=0;i--){
+    const c = crates[i];
+    if(Math.hypot(t.x-c.x, t.y-c.y) < 18){
+      crates.splice(i,1);
+      if(c.type==='repair'){ t.hp = Math.min(MAX_HP, t.hp+30); say('수리 키트 · HP +30'); }
+      if(c.type==='ammo'){ t.specialAmmo++; say('특수탄 +1'); }
+      if(c.type==='fuel'){ t.fuel = 100; say('연료 충전'); }
+    }
+  }
+}
+function update(){
+  tick++;
+  for(const c of clouds){ c.x += c.v; if(c.x > W+140) c.x = -140; }
+  if(state==='title') return;
+  const t = tanks[cur];
+  if(state==='aim'){
+    if(isAI(cur)) aiUpdate();
+    else {
+      if(keys['ArrowLeft'])  t.angle = Math.min(180, t.angle+1);
+      if(keys['ArrowRight']) t.angle = Math.max(0,   t.angle-1);
+      if(keys['ArrowUp'])    t.power = Math.min(100, t.power+1);
+      if(keys['ArrowDown'])  t.power = Math.max(10,  t.power-1);
+      if(charging){ charge += 1.2; if(charge>=100){ charge=100; fire(t, charge); } }
+      const move = (keys['a']||keys['A']? -1:0) + (keys['d']||keys['D']? 1:0);
+      if(move && t.fuel>0 && !charging){
+        const nx = t.x + move*1.2;
+        if(nx>10 && nx<W-10 && Math.abs(groundAt(nx)-groundAt(t.x)) < 5){
+          t.x = nx; t.fuel -= 0.8; settle(t); pickupCrates(t);
+        }
+      }
+    }
+  }
+  if(state==='fly'){
+    for(let i=projs.length-1;i>=0;i--){
+      const p = projs[i];
+      let removed = false;
+      for(let s=0;s<3 && !removed;s++){
+        p.vy += GRAVITY/3; p.vx += wind/3;
+        p.x += p.vx/3;  p.y += p.vy/3;
+        p.age++;
+        if(p.weapon.cluster && !p.bomblet && p.vy > 0){
+          projs.splice(i,1); removed = true;
+          particles.push({type:'ring', x:p.x, y:p.y, r:14, life:12, max:12});
+          for(let b=0;b<p.weapon.cluster;b++){
+            projs.push({ x:p.x, y:p.y,
+                         vx: p.vx + (b-(p.weapon.cluster-1)/2)*0.9,
+                         vy: p.vy*0.35,
+                         weapon: p.weapon, owner: p.owner, age: 999, bomblet:true, trail:[] });
+          }
+          break;
+        }
+        if(p.x<-50||p.x>W+50||p.y>GH+80){ projs.splice(i,1); removed = true; break; }
+        let hit = false;
+        for(const tk of tanks){
+          if(!tk.alive) continue;
+          if(tk===p.owner && p.age<36) continue;
+          if(Math.hypot(tk.x-p.x, tk.y-6-p.y) < 13) hit = true;
+        }
+        if(hit || p.y >= groundAt(p.x)){
+          projs.splice(i,1); removed = true;
+          explode(p.x, p.y, p.weapon);
+          break;
+        }
+      }
+      if(!removed){
+        p.trail.push({x:p.x, y:p.y});
+        if(p.trail.length>40) p.trail.shift();
+      }
+    }
+    if(projs.length===0) resolveTurn();
+  }
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    if(p.type!=='ring' && p.type!=='flash'){ p.x+=p.vx; p.y+=p.vy; p.vy+=0.12; }
+    p.life--;
+    if(p.life<=0) particles.splice(i,1);
+  }
+  if(msgTimer>0) msgTimer--;
+}
+
+// ---------- 그리기 헬퍼 ----------
+function spark(x, y, r, color, lw){
+  ctx.save(); ctx.translate(x,y);
+  ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.lineCap = 'round';
+  for(let i=0;i<8;i++){
+    const a = i*Math.PI/4 + Math.PI/8;
+    const inner = i%2===0? r*0.30 : r*0.34;
+    const outer = i%2===0? r : r*0.72;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a)*inner, Math.sin(a)*inner);
+    ctx.lineTo(Math.cos(a)*outer, Math.sin(a)*outer);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function card(x, y, w, h, r){
+  ctx.save();
+  ctx.shadowColor = theme.shadow; ctx.shadowBlur = 16; ctx.shadowOffsetY = 4;
+  ctx.fillStyle = theme.card;
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,r); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = theme.cardBorder; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(x+0.5,y+0.5,w-1,h-1,r); ctx.stroke();
+}
+function thinBar(x, y, w, ratio, color){
+  ctx.fillStyle = theme.track;
+  ctx.beginPath(); ctx.roundRect(x, y, w, 6, 3); ctx.fill();
+  if(ratio>0.02){
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.roundRect(x, y, Math.max(6, w*ratio), 6, 3); ctx.fill();
+  }
+}
+function label(text, x, y, color){
+  ctx.font = '600 10px '+SANS; ctx.fillStyle = color || theme.sub;
+  ctx.fillText(text.toUpperCase().split('').join('\u200a'), x, y);
+}
+
+// ---------- 그리기: 배경 ----------
+function drawBackdrop(){
+  ctx.fillStyle = theme.sky; ctx.fillRect(0,0,W,H);
+  // 스파크 태양 (클로드 로고 모티프)
+  const pulse = 1 + Math.sin(tick*0.02)*0.03;
+  spark(W*0.82, 92, 30*pulse, ACCENT, 7);
+  // 구름
+  for(const c of clouds){
+    ctx.fillStyle = theme.cloud;
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 40*c.s, 12*c.s, 0, 0, 7);
+    ctx.ellipse(c.x+26*c.s, c.y+3*c.s, 27*c.s, 9*c.s, 0, 0, 7);
+    ctx.ellipse(c.x-27*c.s, c.y+4*c.s, 23*c.s, 8*c.s, 0, 0, 7);
+    ctx.fill();
+  }
+  // 원경 언덕 2겹
+  [0,1].forEach(li=>{
+    const hd = hills[li];
+    ctx.fillStyle = li===0? theme.hillFar : theme.hillNear;
+    ctx.beginPath(); ctx.moveTo(0,H);
+    for(let x=0;x<=W;x+=4) ctx.lineTo(x, hillY(hd,x));
+    ctx.lineTo(W,H); ctx.closePath(); ctx.fill();
+  });
+}
+function drawTerrain(){
+  ctx.beginPath(); ctx.moveTo(0,H);
+  for(let x=0;x<W;x++) ctx.lineTo(x, terrain[x]);
+  ctx.lineTo(W,H); ctx.closePath();
+  ctx.fillStyle = theme.ground; ctx.fill();
+  ctx.strokeStyle = theme.groundTop; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for(let x=0;x<W;x++) x===0? ctx.moveTo(x,terrain[x]) : ctx.lineTo(x,terrain[x]);
+  ctx.stroke();
+}
+
+// ---------- 그리기: 탱크 ----------
+function drawTankShape(t, f){
+  ctx.save(); ctx.translate(t.x, t.y);
+  if(!t.alive) ctx.globalAlpha = 0.35;
+  const ink = theme.id==='dawn'? '#2B2925' : '#1D1C1A';
+  // 포신
+  const rad = t.angle*Math.PI/180;
+  ctx.strokeStyle = t.alive? ink : theme.sub;
+  ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(0,-13); ctx.lineTo(Math.cos(rad)*19, -13-Math.sin(rad)*19); ctx.stroke();
+  ctx.lineCap = 'butt';
+  // 트랙
+  ctx.fillStyle = ink;
+  ctx.beginPath(); ctx.roundRect(-14,-6,28,7,3.5); ctx.fill();
+  ctx.fillStyle = theme.sky;
+  for(const wx of [-8,0,8]){ ctx.beginPath(); ctx.arc(wx, -2.5, 1.8, 0, 7); ctx.fill(); }
+  // 차체
+  ctx.fillStyle = t.color;
+  ctx.beginPath(); ctx.roundRect(-12,-15,24,10,5); ctx.fill();
+  // 포탑 돔
+  ctx.beginPath(); ctx.arc(f*2,-15,6,Math.PI,0); ctx.closePath(); ctx.fill();
+  // 해치 포인트
+  ctx.fillStyle = theme.id==='dawn'? '#FBFAF6' : '#EDE9DC';
+  ctx.beginPath(); ctx.arc(f*2,-16.5,1.7,0,7); ctx.fill();
+  ctx.restore();
+}
+function drawTank(t, idx){
+  const enemy = tanks[1-idx];
+  const f = Math.sign(enemy.x - t.x) || 1;
+  drawTankShape(t, f);
+  // HP 바
+  thinBar(t.x-16, t.y-32, 32, t.hp/MAX_HP, t.color);
+  // 이름
+  ctx.font = '600 10px '+SANS;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = theme.sub;
+  ctx.fillText(t.name, t.x+4, t.y+16);
+  ctx.fillStyle = t.color;
+  ctx.beginPath(); ctx.arc(t.x - ctx.measureText(t.name).width/2 - 3, t.y+12.5, 2.5, 0, 7); ctx.fill();
+  ctx.textAlign = 'left';
+}
+function drawCrate(c){
+  const colors = { repair:'#7FA57A', ammo:ACCENT, fuel:'#6E8CA8' };
+  const glyphs = { repair:'+', ammo:'✦', fuel:'▲' };
+  const bob = Math.sin(tick*0.07)*1.5;
+  const y = c.y + bob;
+  ctx.save();
+  ctx.shadowColor = theme.shadow; ctx.shadowBlur = 8; ctx.shadowOffsetY = 2;
+  ctx.fillStyle = theme.card;
+  ctx.beginPath(); ctx.roundRect(c.x-9, y-9, 18, 18, 5); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = theme.cardBorder; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(c.x-9, y-9, 18, 18, 5); ctx.stroke();
+  ctx.fillStyle = colors[c.type]; ctx.font = 'bold 10px '+SANS; ctx.textAlign='center';
+  ctx.fillText(glyphs[c.type], c.x, y+3.5);
+  ctx.textAlign='left';
+}
+
+// ---------- 그리기: HUD ----------
+function drawHUD(){
+  const t = tanks[cur];
+  // 턴 필 (좌상단)
+  const turnText = t.name + (isAI(cur)? ' · 생각 중'+'.'.repeat(1+Math.floor(tick/20)%3) : '의 턴');
+  ctx.font = '600 12.5px '+SANS;
+  const tw = ctx.measureText(turnText).width;
+  card(20, 16, tw+38, 32, 16);
+  ctx.fillStyle = t.color;
+  ctx.beginPath(); ctx.arc(38, 32, 4.5, 0, 7); ctx.fill();
+  ctx.fillStyle = theme.text; ctx.font = '600 12.5px '+SANS;
+  ctx.fillText(turnText, 50, 36.5);
+
+  // 바람 필 (중앙 상단)
+  card(W/2-64, 16, 128, 32, 16);
+  label('바람', W/2-48, 36);
+  const n = Math.min(5, Math.ceil(Math.abs(wind)/0.013));
+  if(Math.abs(wind)<0.005){
+    ctx.fillStyle = theme.sub; ctx.font = '12px '+SANS;
+    ctx.fillText('—', W/2+14, 36);
+  } else {
+    const dir = Math.sign(wind);
+    for(let i=0;i<n;i++){
+      ctx.fillStyle = i<2? theme.sub : ACCENT;
+      const ax = W/2 + 2 + i*11 + (dir<0? (n-1-i*2)*0 : 0);
+      ctx.save();
+      ctx.translate(W/2+8+i*11, 32);
+      if(dir<0) ctx.scale(-1,1);
+      ctx.beginPath(); ctx.moveTo(4,0); ctx.lineTo(-2,-4); ctx.lineTo(-2,4); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // 하단 좌: 각도/파워 카드
+  card(20, H-76, 300, 56, 14);
+  label('각도', 40, H-56);
+  ctx.fillStyle = theme.text; ctx.font = '26px '+SERIF;
+  ctx.fillText(Math.round(t.angle)+'°', 40, H-32);
+  label('파워', 130, H-56);
+  const pv = Math.round(charging? charge : t.power);
+  ctx.fillStyle = charging? ACCENT : theme.text; ctx.font = '26px '+SERIF;
+  ctx.fillText(pv, 130, H-32);
+  thinBar(185, H-42, 115, (charging? charge:t.power)/100, charging? ACCENT : t.color);
+  label('POWER', 185, H-50);
+
+  // 하단 중: 무기 세그먼트
+  const t0 = t;
+  const segW = 210;
+  card(W/2-segW/2, H-72, segW, 44, 22);
+  const segs = [
+    { key:'normal', text: WEAPONS.normal.name },
+    { key:'special', text: WEAPONS[t0.type.special].name+' ×'+t0.specialAmmo },
+  ];
+  segs.forEach((s,i)=>{
+    const sx = W/2-segW/2+6 + i*(segW/2-6), sw = segW/2-6;
+    const active = t0.weapon===s.key;
+    if(active){
+      ctx.fillStyle = t0.weapon==='special'? ACCENT : (theme.id==='dawn'? '#2B2925':'#EDE9DC');
+      ctx.beginPath(); ctx.roundRect(sx, H-66, sw, 32, 16); ctx.fill();
+    }
+    ctx.fillStyle = active? (theme.id==='dawn'||t0.weapon==='special'? '#FBFAF6':'#1F1E1B') : theme.sub;
+    if(active && theme.id==='dusk' && t0.weapon!=='special') ctx.fillStyle = '#1F1E1B';
+    ctx.font = '600 12px '+SANS; ctx.textAlign='center';
+    ctx.fillText(s.text, sx+sw/2, H-46);
+    ctx.textAlign='left';
+  });
+  label('E 전환', W/2-14, H-16);
+
+  // 하단 우: 연료
+  card(W-240, H-76, 220, 56, 14);
+  label('연료', W-220, H-56);
+  thinBar(W-220, H-42, 150, t.fuel/100, '#7FA57A');
+  ctx.fillStyle = theme.sub; ctx.font = '600 11px '+SANS;
+  ctx.fillText(Math.round(t.fuel), W-56, H-37);
+}
+
+// ---------- 그리기: 씬 ----------
+function drawTitle(){
+  ctx.fillStyle = theme.sky; ctx.fillRect(0,0,W,H);
+  for(const c of clouds){
+    ctx.fillStyle = theme.cloud;
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 40*c.s, 12*c.s, 0, 0, 7);
+    ctx.ellipse(c.x+26*c.s, c.y+3*c.s, 27*c.s, 9*c.s, 0, 0, 7);
+    ctx.fill();
+  }
+  // 로고
+  ctx.fillStyle = theme.text;
+  ctx.font = '400 84px '+SERIF;
+  ctx.textAlign = 'center';
+  ctx.fillText('Fortress', W/2 - 24, 168);
+  const fw = ctx.measureText('Fortress').width;
+  ctx.textAlign = 'left';
+  spark(W/2 - 24 + fw/2 + 38, 138, 20, ACCENT, 5);
+  ctx.fillStyle = theme.sub; ctx.font = '15px '+SANS; ctx.textAlign='center';
+  ctx.fillText('한 발에 승부를 거는 포격전', W/2, 204);
+  ctx.textAlign='left';
+
+  // 메뉴
+  const rows = menuRows();
+  rows.forEach((r,i)=>{
+    const y = 278 + i*58, on = i===menu.sel;
+    if(on){
+      ctx.fillStyle = theme.id==='dawn'? '#EBE6D6' : '#33322E';
+      ctx.beginPath(); ctx.roundRect(W/2-270, y-32, 540, 46, 23); ctx.fill();
+    }
+    ctx.font = '600 11px '+SANS;
+    ctx.fillStyle = on? ACCENT : theme.sub;
+    ctx.fillText(r.label.toUpperCase(), W/2-240, y-4);
+    ctx.fillStyle = on? theme.text : theme.sub;
+    ctx.font = (on?'600 ':'')+'16px '+SANS; ctx.textAlign = 'center';
+    ctx.fillText(r.value, W/2+40, y);
+    if(on){
+      ctx.fillStyle = ACCENT; ctx.font = '600 14px '+SANS;
+      const vw = ctx.measureText(r.value).width;
+      ctx.fillText('‹', W/2+40-vw/2-24, y);
+      ctx.fillText('›', W/2+40+vw/2+24, y);
+    }
+    ctx.textAlign = 'left';
+  });
+  ctx.fillStyle = theme.sub; ctx.font = '12.5px '+SANS; ctx.textAlign='center';
+  ctx.fillText('↑↓ 선택 · ←→ 변경 · Enter 시작', W/2, 278 + rows.length*58 + 26);
+  ctx.textAlign='left';
+
+  // 바닥 띠 + 장식 탱크
+  ctx.fillStyle = theme.ground;
+  ctx.fillRect(0, H-64, W, 64);
+  ctx.strokeStyle = theme.groundTop; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0,H-64); ctx.lineTo(W,H-64); ctx.stroke();
+  const d1 = { x:150, y:H-70, angle:40, color:'#D97757', colorDark:'#B0552F', alive:true };
+  const d2 = { x:W-150, y:H-70, angle:140, color:'#6E8CA8', colorDark:'#52708C', alive:true };
+  ctx.save(); ctx.translate(d1.x,d1.y); ctx.scale(1.8,1.8); ctx.translate(-d1.x,-d1.y); drawTankShape(d1, 1); ctx.restore();
+  ctx.save(); ctx.translate(d2.x,d2.y); ctx.scale(1.8,1.8); ctx.translate(-d2.x,-d2.y); drawTankShape(d2, -1); ctx.restore();
+}
+function draw(){
+  if(state==='title'){ drawTitle(); return; }
+  drawBackdrop();
+  drawTerrain();
+  crates.forEach(drawCrate);
+  tanks.forEach((t,i)=>drawTank(t,i));
+
+  // 포탄: 점선 궤적 + 잉크 도트
+  for(const p of projs){
+    ctx.strokeStyle = theme.trail; ctx.lineWidth = 1.5;
+    ctx.setLineDash([2,6]);
+    ctx.beginPath();
+    p.trail.forEach((q,i)=> i===0? ctx.moveTo(q.x,q.y) : ctx.lineTo(q.x,q.y));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = p.bomblet? ACCENT : (theme.id==='dawn'? '#2B2925':'#EDE9DC');
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.bomblet? 3:4, 0, 7); ctx.fill();
+  }
+  // 파티클
+  for(const p of particles){
+    if(p.type==='ring'){
+      const pr = p.r * (1.35 - (p.life/p.max)*0.85);
+      ctx.globalAlpha = (p.life/p.max)*0.9;
+      ctx.strokeStyle = ACCENT; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(p.x,p.y,pr,0,7); ctx.stroke();
+      ctx.globalAlpha = 1;
+      continue;
+    }
+    if(p.type==='flash'){
+      ctx.globalAlpha = (p.life/p.max)*0.85;
+      ctx.fillStyle = theme.id==='dawn'? '#FBFAF6' : '#EDE9DC';
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r*(1.15-p.life/p.max*0.5),0,7); ctx.fill();
+      ctx.globalAlpha = 1;
+      continue;
+    }
+    ctx.globalAlpha = Math.min(1, p.life/18);
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 2.2, 0, 7); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  drawHUD();
+
+  if(msgTimer>0){
+    ctx.globalAlpha = Math.min(1, msgTimer/30);
+    ctx.fillStyle = theme.text; ctx.font = '26px '+SERIF; ctx.textAlign='center';
+    ctx.fillText(msg, W/2, 108);
+    ctx.textAlign='left'; ctx.globalAlpha = 1;
+  }
+  if(state==='over'){
+    ctx.fillStyle = theme.id==='dawn'? 'rgba(243,240,231,0.93)' : 'rgba(38,38,36,0.93)';
+    ctx.fillRect(0,0,W,H);
+    spark(W/2, H/2-108, 26, ACCENT, 6);
+    ctx.fillStyle = theme.text; ctx.font = '400 58px '+SERIF; ctx.textAlign='center';
+    ctx.fillText(winner? 'Winner' : 'Draw', W/2, H/2-14);
+    if(winner){
+      ctx.fillStyle = winner.color; ctx.font = '600 22px '+SANS;
+      ctx.fillText(winner.name, W/2, H/2+28);
+    }
+    ctx.fillStyle = theme.sub; ctx.font = '13px '+SANS;
+    ctx.fillText('R 키로 타이틀', W/2, H/2+64);
+    ctx.textAlign='left';
+  }
+}
+
+function loop(){ update(); draw(); requestAnimationFrame(loop); }
+toTitle(); loop();
+</script>
+</body>
+</html>
